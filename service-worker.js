@@ -1,5 +1,7 @@
 const BASE = '/amset-refund-scam-demo/';
-const CACHE_PREFIX = 'amset-refund-demo-';
+const EXPERIMENT = BASE === '/';
+const PACK = EXPERIMENT ? 'experiment-offline-pack.json' : 'offline-pack.json';
+const CACHE_PREFIX = EXPERIMENT ? 'amset-experiment-' : 'amset-refund-demo-';
 const READY_URL = `${BASE}offline-ready`;
 
 self.addEventListener('install', (event) => {
@@ -38,7 +40,7 @@ self.addEventListener('message', (event) => {
   if (event.data?.type !== 'download' || !event.ports[0]) return;
   const port = event.ports[0];
   event.waitUntil((async () => {
-    const manifestResponse = await fetchWithRetry(new Request(`${BASE}offline-pack.json`, { cache: 'reload' }));
+    const manifestResponse = await fetchWithRetry(new Request(`${BASE}${PACK}`, { cache: 'reload' }));
     const manifest = await manifestResponse.json();
     const cache = await caches.open(`${CACHE_PREFIX}${manifest.version}`);
     let done = 0;
@@ -47,6 +49,9 @@ self.addEventListener('message', (event) => {
       const request = new Request(`${BASE}${file.path}`, { cache: 'reload' });
       if (!await cache.match(request)) {
         const response = await fetchWithRetry(request);
+        if (!file.path.endsWith('.html') && response.headers.get('Content-Type')?.startsWith('text/html')) {
+          throw new Error(`教材ファイルが見つかりません: ${file.path}`);
+        }
         await cache.put(request, response);
       }
       done++;
@@ -64,8 +69,8 @@ self.addEventListener('message', (event) => {
 async function respondToRange(cached, rangeHeader) {
   const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
   if (!match) return cached;
-  const data = await cached.arrayBuffer();
-  const length = data.byteLength;
+  const data = await cached.blob();
+  const length = data.size;
   const start = match[1] ? Number(match[1]) : Math.max(0, length - Number(match[2]));
   const end = match[2] && match[1] ? Math.min(length - 1, Number(match[2])) : length - 1;
   if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= length) {
@@ -82,15 +87,27 @@ async function respondToRange(cached, rangeHeader) {
   });
 }
 
+function isExperimentPage(url) {
+  return url.pathname === BASE && (url.searchParams.has('experiment-preview')
+    || ['A', 'B', 'C'].includes(url.searchParams.get('experiment')));
+}
+
 self.addEventListener('fetch', (event) => {
   const request = event.request;
   const url = new URL(request.url);
   if (request.method !== 'GET' || url.origin !== self.location.origin || !url.pathname.startsWith(BASE)) return;
   event.respondWith((async () => {
+    if (EXPERIMENT) {
+      const page = request.mode === 'navigate' ? url : await self.clients.get(event.clientId);
+      const pageUrl = page && new URL(page.url ?? page.href);
+      if (!pageUrl || !isExperimentPage(pageUrl)) return fetch(request);
+    }
     const cache = await getReadyCache();
     if (request.mode === 'navigate' && (url.pathname === BASE || url.pathname === `${BASE}index.html`)) {
       try {
-        return await fetch(request);
+        const response = await fetch(request, EXPERIMENT && cache ? { signal: AbortSignal.timeout(2000) } : undefined);
+        if (EXPERIMENT && cache && !response.ok) return await cache.match(`${BASE}index.html`) ?? response;
+        return response;
       } catch {
         return await cache?.match(`${BASE}index.html`) ?? Response.error();
       }
